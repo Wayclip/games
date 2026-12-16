@@ -1,0 +1,17 @@
+{
+    "extends": "@tsconfig/strictest",
+    "compilerOptions": {
+        "target": "esnext",
+        "module": "esnext",
+        "moduleResolution": "bundler",
+        "rootDir": "./",
+        "noEmit": true,
+        "forceConsistentCasingInFileNames": true,
+        "noPropertyAccessFromIndexSignature": false,
+        "paths": {
+            "@/*": ["./src/*"]
+        },
+        "types": ["bun"]
+    },
+    "include": ["./src/**/*", "./*.ts"]
+}

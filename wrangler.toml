@@ -1,0 +1,12 @@
+"$schema" = "./node_modules/wrangler/config-schema.json"
+name = "wayclip-games"
+compatibility_date = "2026-12-17"
+workers_dev = false
+
+[route]
+pattern = "games.wayclip.com/*"
+zone_name = "wayclip.com"
+
+[assets]
+directory = "./dist"
+not_found_handling = "none"

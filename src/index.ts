@@ -1,0 +1,180 @@
+import Bun from 'bun';
+import { chunk, groupBy, sortBy, unique } from 'remeda';
+import { discord, igdb } from '@/api';
+import blacklists from '@/blacklists.json' with { type: 'json' };
+
+const exact = new Set(blacklists.exact);
+const prefix = new RegExp(`^(${blacklists.prefix.join('|')})`);
+const pattern = new RegExp(blacklists.pattern.join('|'));
+
+interface GameRecord {
+    name: string;
+    steamAppId: number | null;
+    executables: Set<string>;
+    igdbId: number | null;
+    coverId: string | null;
+}
+
+interface IgdbGame {
+    id: number;
+    name: string;
+    cover?: { image_id?: string };
+    version_parent?: { id: number; name: string; cover?: { image_id?: string } };
+}
+
+const normalize = (name: string): string =>
+    name
+        .normalize('NFKD')
+        .replace(/\p{M}/gu, '')
+        .toLowerCase()
+        .replace(/[^\p{L}\p{N}]+/gu, '_')
+        .replace(/^_+|_+$/g, '');
+
+const apps = await discord.get('applications/detectable').json<
+    {
+        name: string;
+        executables: { name: string; os: string; is_launcher: boolean }[];
+        third_party_skus: { id: string; distributor: string }[];
+    }[]
+>();
+
+const records: GameRecord[] = apps.flatMap((app) => {
+    const executables = app.executables
+        .filter((entry) => !entry.is_launcher && (entry.os === 'win32' || entry.os === 'linux'))
+        .map((entry) => entry.name.replace(/^.*\//, '').replace(/^>+|\.exe$/g, ''))
+        .filter(
+            (executable) =>
+                !executable.endsWith('.app') &&
+                !exact.has(executable) &&
+                !prefix.test(executable) &&
+                !pattern.test(executable),
+        );
+
+    return executables.length > 0
+        ? [
+              {
+                  name: app.name,
+                  steamAppId:
+                      app.third_party_skus
+                          .filter((sku) => sku.distributor === 'steam')
+                          .map((sku) => Number(sku.id))
+                          .find(Number.isInteger) ?? null,
+                  executables: new Set(executables),
+                  igdbId: null,
+                  coverId: null,
+              },
+          ]
+        : [];
+});
+
+const bySteam = new Map<number, GameRecord>(
+    records.flatMap((record) => (record.steamAppId != null ? [[record.steamAppId, record] as const] : [])),
+);
+for (const steamIds of chunk([...bySteam.keys()], 500)) {
+    const external = await igdb
+        .post('external_games', {
+            body: `fields uid,game.id,game.name,game.cover.image_id,game.version_parent.id,game.version_parent.name,game.version_parent.cover.image_id; where external_game_source = 1 & uid = (${steamIds.join(', ')}); limit 500;`,
+        })
+        .json<{ uid?: string; game?: IgdbGame }[]>();
+
+    for (const { uid, game } of external) {
+        if (!game) continue;
+
+        const record = bySteam.get(Number(uid));
+        if (!record || record.igdbId != null) continue;
+
+        const target = game.version_parent ?? game;
+        record.igdbId = target.id;
+        record.coverId = target.cover?.image_id ?? game.cover?.image_id ?? null;
+        record.name = target.name;
+    }
+}
+
+const unmatched = records.filter((record) => record.steamAppId == null);
+const byName = groupBy(unmatched, (record) => normalize(record.name));
+for (const names of chunk(unique(unmatched.map((record) => record.name)), 50)) {
+    const escaped = names.map((name) => `"${name.replaceAll('\\', '\\\\').replaceAll('"', '\\"')}"`).join(', ');
+    const games = await igdb
+        .post('games', {
+            body: `fields id,name,cover.image_id; where name = (${escaped}) & platforms = (6, 3) & version_parent = null; limit 500;`,
+        })
+        .json<IgdbGame[]>();
+
+    for (const game of games) {
+        const normalizedName = normalize(game.name);
+        if (!normalizedName) continue;
+        for (const record of byName[normalizedName] ?? []) {
+            if (record.igdbId != null) continue;
+            record.igdbId = game.id;
+            record.coverId = game.cover?.image_id ?? null;
+            record.name = game.name;
+        }
+    }
+}
+
+const merge = (list: GameRecord[], keyOf: (record: GameRecord) => string | null): GameRecord[] => {
+    const index = new Map<string, GameRecord>();
+    const result: GameRecord[] = [];
+
+    for (const record of list) {
+        const key = keyOf(record);
+        const existing = key != null ? index.get(key) : undefined;
+
+        if (existing) {
+            existing.executables = new Set([...existing.executables, ...record.executables]);
+            if (existing.igdbId == null) existing.igdbId = record.igdbId;
+            if (existing.coverId == null) existing.coverId = record.coverId;
+            if (existing.steamAppId == null) existing.steamAppId = record.steamAppId;
+        } else {
+            if (key != null) index.set(key, record);
+            result.push(record);
+        }
+    }
+
+    return result;
+};
+
+const deduped = merge(
+    merge(
+        merge(records, (record) => (record.igdbId != null ? `igdb:${record.igdbId}` : null)),
+        (record) => (record.steamAppId != null ? `steam:${record.steamAppId}` : null),
+    ),
+    (record) => `name:${normalize(record.name)}`,
+);
+
+const byExecutable = groupBy(
+    deduped.flatMap((record) => [...record.executables].map((executable) => ({ executable, record }))),
+    ({ executable }) => executable,
+);
+
+for (const [executable, claims] of Object.entries(byExecutable)) {
+    if (claims.length < 2) continue;
+
+    const [preferred] = sortBy(
+        claims,
+        ({ record }) => record.steamAppId == null,
+        ({ record }) => normalize(executable).replaceAll('_', '') !== normalize(record.name).replaceAll('_', ''),
+        ({ record }) => record.name.toLowerCase(),
+    );
+
+    for (const { record } of claims) {
+        if (record !== preferred?.record) record.executables.delete(executable);
+    }
+}
+
+const rows = sortBy(
+    deduped
+        .filter((record) => record.executables.size > 0)
+        .map((record) => ({
+            i: record.igdbId,
+            n: record.name,
+            s: record.steamAppId,
+            c: record.coverId,
+            e: [...record.executables].sort(),
+        })),
+    (row) => row.n.toLowerCase(),
+);
+
+await Bun.write(`${import.meta.dir}/../dist/games.json`, JSON.stringify(rows));
+
+console.log(`${rows.length} games saved`);
