@@ -1,5 +1,5 @@
 import Bun from 'bun';
-import { chunk, groupBy, sortBy, unique } from 'remeda';
+import { chunk, groupBy, sortBy } from 'remeda';
 import { discord, igdb } from '@/api';
 import blacklists from '@/blacklists.json' with { type: 'json' };
 
@@ -10,6 +10,7 @@ const pattern = new RegExp(blacklists.pattern.join('|'));
 interface GameRecord {
     name: string;
     steamAppId: number | null;
+    steamAppIds: number[];
     executables: Set<string>;
     igdbId: number | null;
     coverId: string | null;
@@ -18,8 +19,10 @@ interface GameRecord {
 interface IgdbGame {
     id: number;
     name: string;
+    slug?: string;
     cover?: { image_id?: string };
     version_parent?: { id: number; name: string; cover?: { image_id?: string } };
+    external_games?: { uid?: string; external_game_source?: number }[];
 }
 
 const normalize = (name: string): string =>
@@ -29,6 +32,12 @@ const normalize = (name: string): string =>
         .toLowerCase()
         .replace(/[^\p{L}\p{N}]+/gu, '_')
         .replace(/^_+|_+$/g, '');
+
+const slugify = (name: string): string =>
+    name
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, '-')
+        .replace(/^-|-$/g, '');
 
 const apps = await discord.get('applications/detectable').json<
     {
@@ -50,15 +59,17 @@ const records: GameRecord[] = apps.flatMap((app) => {
                 !pattern.test(executable),
         );
 
+    const steamAppIds = app.third_party_skus
+        .filter((sku) => sku.distributor === 'steam')
+        .map((sku) => Number(sku.id))
+        .filter(Number.isInteger);
+
     return executables.length > 0
         ? [
               {
                   name: app.name,
-                  steamAppId:
-                      app.third_party_skus
-                          .filter((sku) => sku.distributor === 'steam')
-                          .map((sku) => Number(sku.id))
-                          .find(Number.isInteger) ?? null,
+                  steamAppId: steamAppIds.length > 0 ? Math.min(...steamAppIds) : null,
+                  steamAppIds,
                   executables: new Set(executables),
                   igdbId: null,
                   coverId: null,
@@ -68,7 +79,7 @@ const records: GameRecord[] = apps.flatMap((app) => {
 });
 
 const bySteam = new Map<number, GameRecord>(
-    records.flatMap((record) => (record.steamAppId != null ? [[record.steamAppId, record] as const] : [])),
+    records.flatMap((record) => record.steamAppIds.map((steamAppId) => [steamAppId, record] as const)),
 );
 for (const steamIds of chunk([...bySteam.keys()], 500)) {
     const external = await igdb
@@ -84,30 +95,35 @@ for (const steamIds of chunk([...bySteam.keys()], 500)) {
         if (!record || record.igdbId != null) continue;
 
         const target = game.version_parent ?? game;
+        record.steamAppId = Number(uid);
         record.igdbId = target.id;
         record.coverId = target.cover?.image_id ?? game.cover?.image_id ?? null;
         record.name = target.name;
     }
 }
 
-const unmatched = records.filter((record) => record.steamAppId == null);
-const byName = groupBy(unmatched, (record) => normalize(record.name));
-for (const names of chunk(unique(unmatched.map((record) => record.name)), 50)) {
-    const escaped = names.map((name) => `"${name.replaceAll('\\', '\\\\').replaceAll('"', '\\"')}"`).join(', ');
+const unmatched = records.filter((record) => record.igdbId == null);
+const bySlug = groupBy(unmatched, (record) => slugify(record.name));
+for (const slugs of chunk(Object.keys(bySlug).filter(Boolean), 50)) {
+    const escaped = slugs.map((slug) => `"${slug}"`).join(', ');
     const games = await igdb
         .post('games', {
-            body: `fields id,name,cover.image_id; where name = (${escaped}) & platforms = (6, 3) & version_parent = null; limit 500;`,
+            body: `fields id,name,slug,cover.image_id,external_games.uid,external_games.external_game_source; where slug = (${escaped}) & platforms = (6, 3) & version_parent = null; limit 500;`,
         })
         .json<IgdbGame[]>();
 
     for (const game of games) {
-        const normalizedName = normalize(game.name);
-        if (!normalizedName) continue;
-        for (const record of byName[normalizedName] ?? []) {
+        const slug = game.slug ?? slugify(game.name);
+        if (!slug) continue;
+        for (const record of bySlug[slug] ?? []) {
             if (record.igdbId != null) continue;
             record.igdbId = game.id;
             record.coverId = game.cover?.image_id ?? null;
             record.name = game.name;
+            const steamId = Number(
+                game.external_games?.find((externalGame) => externalGame.external_game_source === 1)?.uid,
+            );
+            if (Number.isInteger(steamId)) record.steamAppId = steamId;
         }
     }
 }
